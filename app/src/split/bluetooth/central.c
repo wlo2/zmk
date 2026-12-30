@@ -46,8 +46,23 @@ enum peripheral_slot_state {
     PERIPHERAL_SLOT_STATE_CONNECTED,
 };
 
+// Once the characteristics of a peripheral are known, they are subscribed to and read one at a time
+// in this order. Doing it during discovery can exhaust the ATT request pool, which ends discovery
+// early and leaves a connected peripheral whose key presses are never received.
+enum peripheral_setup_step {
+    PERIPHERAL_SETUP_STEP_NONE,
+    PERIPHERAL_SETUP_STEP_POSITION_SUBSCRIBE,
+    PERIPHERAL_SETUP_STEP_SENSOR_SUBSCRIBE,
+    PERIPHERAL_SETUP_STEP_BATT_LVL_SUBSCRIBE,
+    PERIPHERAL_SETUP_STEP_BATT_LVL_READ,
+    PERIPHERAL_SETUP_STEP_BATT_LVL_STATUS_SUBSCRIBE,
+    PERIPHERAL_SETUP_STEP_BATT_LVL_STATUS_READ,
+    PERIPHERAL_SETUP_STEP_DONE,
+};
+
 struct peripheral_slot {
     enum peripheral_slot_state state;
+    enum peripheral_setup_step setup_step;
     struct bt_conn *conn;
     struct bt_gatt_discover_params discover_params;
     struct bt_gatt_subscribe_params subscribe_params;
@@ -164,6 +179,9 @@ void peripheral_event_work_callback(struct k_work *work);
 
 K_WORK_DEFINE(peripheral_event_work, peripheral_event_work_callback);
 
+static void peripheral_setup_step_done(struct bt_conn *conn, enum peripheral_setup_step step,
+                                       int err);
+
 int peripheral_slot_index_for_conn(struct bt_conn *conn) {
     for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; i++) {
         if (peripherals[i].conn == conn) {
@@ -226,8 +244,23 @@ int release_peripheral_slot(int index) {
         slot->changed_positions[i] = 0U;
     }
 
-    // Clean up previously discovered handles;
+    // Clean up previously discovered handles. This includes the CCC handles: a peripheral may come
+    // back with different firmware, and a stale CCC handle would be written to without discovery.
+    slot->setup_step = PERIPHERAL_SETUP_STEP_NONE;
     slot->subscribe_params.value_handle = 0;
+    slot->subscribe_params.ccc_handle = 0;
+    slot->sensor_subscribe_params.value_handle = 0;
+    slot->sensor_subscribe_params.ccc_handle = 0;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+    slot->batt_lvl_subscribe_params.value_handle = 0;
+    slot->batt_lvl_subscribe_params.ccc_handle = 0;
+    slot->batt_lvl_read_params.single.handle = 0;
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING)
+    slot->batt_lvl_status_subscribe_params.value_handle = 0;
+    slot->batt_lvl_status_subscribe_params.ccc_handle = 0;
+    slot->batt_lvl_status_read_params.single.handle = 0;
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING) */
     slot->run_behavior_handle = 0;
     slot->selected_physical_layout_handle = 0;
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
@@ -284,6 +317,7 @@ static uint8_t split_central_sensor_notify_func(struct bt_conn *conn,
     if (!data) {
         LOG_DBG("[UNSUBSCRIBED]");
         params->value_handle = 0U;
+        peripheral_setup_step_done(conn, PERIPHERAL_SETUP_STEP_SENSOR_SUBSCRIBE, -ENOENT);
         return BT_GATT_ITER_STOP;
     }
 
@@ -373,6 +407,7 @@ static uint8_t split_central_notify_func(struct bt_conn *conn,
     if (!data) {
         LOG_DBG("[UNSUBSCRIBED]");
         params->value_handle = 0U;
+        peripheral_setup_step_done(conn, PERIPHERAL_SETUP_STEP_POSITION_SUBSCRIBE, -ENOENT);
         return BT_GATT_ITER_STOP;
     }
 
@@ -420,6 +455,7 @@ static uint8_t split_central_battery_level_notify_func(struct bt_conn *conn,
     if (!data) {
         LOG_DBG("[UNSUBSCRIBED]");
         params->value_handle = 0U;
+        peripheral_setup_step_done(conn, PERIPHERAL_SETUP_STEP_BATT_LVL_SUBSCRIBE, -ENOENT);
         return BT_GATT_ITER_STOP;
     }
 
@@ -451,6 +487,7 @@ static uint8_t split_central_battery_level_read_func(struct bt_conn *conn, uint8
                                                      const void *data, uint16_t length) {
     if (err > 0) {
         LOG_ERR("Error during reading peripheral battery level: %u", err);
+        peripheral_setup_step_done(conn, PERIPHERAL_SETUP_STEP_BATT_LVL_READ, -EIO);
         return BT_GATT_ITER_STOP;
     }
 
@@ -463,6 +500,7 @@ static uint8_t split_central_battery_level_read_func(struct bt_conn *conn, uint8
 
     if (!data) {
         LOG_DBG("[READ COMPLETED]");
+        peripheral_setup_step_done(conn, PERIPHERAL_SETUP_STEP_BATT_LVL_READ, 0);
         return BT_GATT_ITER_STOP;
     }
 
@@ -528,6 +566,7 @@ split_central_battery_level_status_notify_func(struct bt_conn *conn,
     if (!data) {
         LOG_DBG("[UNSUBSCRIBED]");
         params->value_handle = 0U;
+        peripheral_setup_step_done(conn, PERIPHERAL_SETUP_STEP_BATT_LVL_STATUS_SUBSCRIBE, -ENOENT);
         return BT_GATT_ITER_STOP;
     }
 
@@ -568,11 +607,13 @@ static uint8_t split_central_battery_level_status_read_func(struct bt_conn *conn
                                                             const void *data, uint16_t length) {
     if (err) {
         LOG_ERR("Battery level status read failed (err %u)", err);
+        peripheral_setup_step_done(conn, PERIPHERAL_SETUP_STEP_BATT_LVL_STATUS_READ, -EIO);
         return BT_GATT_ITER_STOP;
     }
 
     if (!data) {
         LOG_DBG("[READ COMPLETED]");
+        peripheral_setup_step_done(conn, PERIPHERAL_SETUP_STEP_BATT_LVL_STATUS_READ, 0);
         return BT_GATT_ITER_STOP;
     }
 
@@ -605,6 +646,120 @@ static int split_central_subscribe(struct bt_conn *conn, struct bt_gatt_subscrib
     }
 
     return err;
+}
+
+static void peripheral_setup_subscribed_cb(struct bt_conn *conn, uint8_t err,
+                                           struct bt_gatt_subscribe_params *params) {
+    struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
+    if (slot == NULL) {
+        return;
+    }
+
+    enum peripheral_setup_step step = PERIPHERAL_SETUP_STEP_NONE;
+    if (params == &slot->subscribe_params) {
+        step = PERIPHERAL_SETUP_STEP_POSITION_SUBSCRIBE;
+    } else if (params == &slot->sensor_subscribe_params) {
+        step = PERIPHERAL_SETUP_STEP_SENSOR_SUBSCRIBE;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+    } else if (params == &slot->batt_lvl_subscribe_params) {
+        step = PERIPHERAL_SETUP_STEP_BATT_LVL_SUBSCRIBE;
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING)
+    } else if (params == &slot->batt_lvl_status_subscribe_params) {
+        step = PERIPHERAL_SETUP_STEP_BATT_LVL_STATUS_SUBSCRIBE;
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING) */
+    }
+
+    peripheral_setup_step_done(conn, step, err ? -EIO : 0);
+}
+
+static int peripheral_setup_subscribe(struct peripheral_slot *slot,
+                                      struct bt_gatt_subscribe_params *params) {
+    if (!params->value_handle) {
+        return -ENOTSUP;
+    }
+
+    params->ccc_handle = 0;
+    params->subscribe = peripheral_setup_subscribed_cb;
+    return split_central_subscribe(slot->conn, params);
+}
+
+// Starts the given step. Returns 0 if peripheral_setup_step_done() will be called for it later, or
+// an error if it won't be, including for steps this peripheral does not support.
+static int peripheral_setup_start_step(struct peripheral_slot *slot,
+                                       enum peripheral_setup_step step) {
+    switch (step) {
+    case PERIPHERAL_SETUP_STEP_POSITION_SUBSCRIBE:
+        return peripheral_setup_subscribe(slot, &slot->subscribe_params);
+#if ZMK_KEYMAP_HAS_SENSORS
+    case PERIPHERAL_SETUP_STEP_SENSOR_SUBSCRIBE:
+        return peripheral_setup_subscribe(slot, &slot->sensor_subscribe_params);
+#endif /* ZMK_KEYMAP_HAS_SENSORS */
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+    case PERIPHERAL_SETUP_STEP_BATT_LVL_SUBSCRIBE:
+        return peripheral_setup_subscribe(slot, &slot->batt_lvl_subscribe_params);
+    case PERIPHERAL_SETUP_STEP_BATT_LVL_READ:
+        return slot->batt_lvl_read_params.single.handle
+                   ? bt_gatt_read(slot->conn, &slot->batt_lvl_read_params)
+                   : -ENOTSUP;
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING)
+    case PERIPHERAL_SETUP_STEP_BATT_LVL_STATUS_SUBSCRIBE:
+        return peripheral_setup_subscribe(slot, &slot->batt_lvl_status_subscribe_params);
+    case PERIPHERAL_SETUP_STEP_BATT_LVL_STATUS_READ:
+        return slot->batt_lvl_status_read_params.single.handle
+                   ? bt_gatt_read(slot->conn, &slot->batt_lvl_status_read_params)
+                   : -ENOTSUP;
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING) */
+    default:
+        return -ENOTSUP;
+    }
+}
+
+static void peripheral_setup_step_done(struct bt_conn *conn, enum peripheral_setup_step step,
+                                       int err) {
+    struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
+
+    // A failure can be reported more than once, and subscriptions also end on disconnect.
+    if (slot == NULL || step == PERIPHERAL_SETUP_STEP_NONE || slot->setup_step != step) {
+        return;
+    }
+
+    while (true) {
+        if (err && step == PERIPHERAL_SETUP_STEP_POSITION_SUBSCRIBE) {
+            // Without key presses the connection is useless, so start over.
+            LOG_ERR("Failed to subscribe to key positions (err %d), reconnecting", err);
+            slot->setup_step = PERIPHERAL_SETUP_STEP_DONE;
+            bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+            return;
+        }
+
+        slot->setup_step = ++step;
+        if (step == PERIPHERAL_SETUP_STEP_DONE) {
+            LOG_DBG("Peripheral setup done");
+            return;
+        }
+
+        err = peripheral_setup_start_step(slot, step);
+        if (!err) {
+            return;
+        }
+        if (err != -ENOTSUP) {
+            LOG_WRN("Peripheral setup step %d failed (err %d)", step, err);
+        }
+    }
+}
+
+static void peripheral_setup_begin(struct peripheral_slot *slot) {
+    if (slot->setup_step != PERIPHERAL_SETUP_STEP_NONE) {
+        return;
+    }
+
+    slot->setup_step = PERIPHERAL_SETUP_STEP_POSITION_SUBSCRIBE;
+    int err = peripheral_setup_start_step(slot, slot->setup_step);
+    if (err) {
+        peripheral_setup_step_done(slot->conn, slot->setup_step, err);
+    }
 }
 
 static int update_peripheral_selected_layout(struct peripheral_slot *slot, uint8_t layout_idx) {
@@ -652,6 +807,10 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
                                                  struct bt_gatt_discover_params *params) {
     if (!attr) {
         LOG_DBG("Discover complete");
+        struct peripheral_slot *done_slot = peripheral_slot_for_conn(conn);
+        if (done_slot != NULL) {
+            peripheral_setup_begin(done_slot);
+        }
         return BT_GATT_ITER_STOP;
     }
 
@@ -679,7 +838,6 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
             slot->subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
             slot->subscribe_params.notify = split_central_notify_func;
             slot->subscribe_params.value = BT_GATT_CCC_NOTIFY;
-            split_central_subscribe(conn, &slot->subscribe_params);
 #if ZMK_KEYMAP_HAS_SENSORS
         } else if (bt_uuid_cmp(chrc_uuid,
                                BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_SENSOR_STATE_UUID)) == 0) {
@@ -692,7 +850,6 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
             slot->sensor_subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
             slot->sensor_subscribe_params.notify = split_central_sensor_notify_func;
             slot->sensor_subscribe_params.value = BT_GATT_CCC_NOTIFY;
-            split_central_subscribe(conn, &slot->sensor_subscribe_params);
 #endif /* ZMK_KEYMAP_HAS_SENSORS */
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
         } else if (bt_uuid_cmp(chrc_uuid, BT_UUID_DECLARE_128(ZMK_SPLIT_BT_INPUT_EVENT_UUID)) ==
@@ -741,13 +898,11 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
             slot->batt_lvl_subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
             slot->batt_lvl_subscribe_params.notify = split_central_battery_level_notify_func;
             slot->batt_lvl_subscribe_params.value = BT_GATT_CCC_NOTIFY;
-            split_central_subscribe(conn, &slot->batt_lvl_subscribe_params);
 
             slot->batt_lvl_read_params.func = split_central_battery_level_read_func;
             slot->batt_lvl_read_params.handle_count = 1;
             slot->batt_lvl_read_params.single.handle = bt_gatt_attr_value_handle(attr);
             slot->batt_lvl_read_params.single.offset = 0;
-            bt_gatt_read(conn, &slot->batt_lvl_read_params);
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING)
         } else if (!bt_uuid_cmp(((struct bt_gatt_chrc *)attr->user_data)->uuid,
@@ -761,13 +916,11 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
                 split_central_battery_level_status_notify_func;
             // The characteristic is indicated rather than notified.
             slot->batt_lvl_status_subscribe_params.value = BT_GATT_CCC_INDICATE;
-            split_central_subscribe(conn, &slot->batt_lvl_status_subscribe_params);
 
             slot->batt_lvl_status_read_params.func = split_central_battery_level_status_read_func;
             slot->batt_lvl_status_read_params.handle_count = 1;
             slot->batt_lvl_status_read_params.single.handle = bt_gatt_attr_value_handle(attr);
             slot->batt_lvl_status_read_params.single.offset = 0;
-            bt_gatt_read(conn, &slot->batt_lvl_status_read_params);
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING) */
         }
         break;
@@ -817,34 +970,39 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
         break;
     }
 
-    bool subscribed = slot->run_behavior_handle && slot->subscribe_params.value_handle &&
+    bool discovered = slot->run_behavior_handle && slot->subscribe_params.value_handle &&
                       slot->selected_physical_layout_handle;
 
 #if ZMK_KEYMAP_HAS_SENSORS
-    subscribed = subscribed && slot->sensor_subscribe_params.value_handle;
+    discovered = discovered && slot->sensor_subscribe_params.value_handle;
 #endif /* ZMK_KEYMAP_HAS_SENSORS */
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
-    subscribed = subscribed && slot->update_hid_indicators;
+    discovered = discovered && slot->update_hid_indicators;
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
-    subscribed = subscribed && slot->batt_lvl_subscribe_params.value_handle;
+    discovered = discovered && slot->batt_lvl_subscribe_params.value_handle;
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING)
     // Sits above battery level in the BAS handle range, so discovery has to keep
     // going past it. Peripherals without it just discover to the end.
-    subscribed = subscribed && slot->batt_lvl_status_subscribe_params.value_handle;
+    discovered = discovered && slot->batt_lvl_status_subscribe_params.value_handle;
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING) */
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
     for (size_t i = 0; i < ARRAY_SIZE(peripheral_input_slots); i++) {
         if (input_slot_is_open(i) || input_slot_is_pending(i)) {
-            subscribed = false;
+            discovered = false;
             break;
         }
     }
 #endif // IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
 
-    return subscribed ? BT_GATT_ITER_STOP : BT_GATT_ITER_CONTINUE;
+    if (discovered) {
+        peripheral_setup_begin(slot);
+        return BT_GATT_ITER_STOP;
+    }
+
+    return BT_GATT_ITER_CONTINUE;
 }
 
 static uint8_t split_central_service_discovery_func(struct bt_conn *conn,
