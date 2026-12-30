@@ -99,6 +99,18 @@ config ZMK_SPLIT_BLE_PERIPHERAL_POSITION_QUEUE_SIZE
     int "Max number of key position state events to queue to send to the central"
     default 10
 
+config ZMK_SPLIT_BLE_PERIPHERAL_SLOW_ADV_INTERVAL_MS
+    int "Advertising interval in milliseconds while the central is away"
+    range 100 2000
+    default 1000
+    help
+      After losing the central, a peripheral advertises as fast as possible for
+      1.28 seconds and then at this interval until the central is back. A key
+      press repeats the fast burst. Longer intervals use less power but make
+      reconnecting without a key press slower. The central gives up on a
+      connection attempt after BT_CREATE_CONN_TIMEOUT (3 seconds by default),
+      so the interval has to stay well below that.
+
 config BT_MAX_PAIRED
     default 1
 

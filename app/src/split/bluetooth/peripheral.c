@@ -34,6 +34,7 @@
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #include <zmk/event_manager.h>
+#include <zmk/events/position_state_changed.h>
 #include <zmk/events/split_peripheral_status_changed.h>
 #include <zmk/ble.h>
 #include <zmk/split/bluetooth/uuid.h>
@@ -56,6 +57,16 @@ static void each_bond(const struct bt_bond_info *info, void *user_data) {
     }
 }
 
+// Used for as long as the central stays away, so the interval sets what an unconnected half draws.
+// The controller advertises at the minimum; the maximum only has to be no lower.
+#define SLOW_ADV_INT_MIN                                                                           \
+    BT_GAP_MS_TO_ADV_INTERVAL(CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_SLOW_ADV_INTERVAL_MS)
+#define SLOW_ADV_INT_MAX (SLOW_ADV_INT_MIN + SLOW_ADV_INT_MIN / 5)
+
+#define ZMK_ADV_CONN_DIR_SLOW(_peer)                                                               \
+    BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_DIR_MODE_LOW_DUTY, SLOW_ADV_INT_MIN,        \
+                    SLOW_ADV_INT_MAX, _peer)
+
 static int start_advertising(bool low_duty) {
     bt_addr_le_t central_addr = bt_addr_le_none;
 
@@ -63,8 +74,8 @@ static int start_advertising(bool low_duty) {
 
     if (bt_addr_le_cmp(&central_addr, BT_ADDR_LE_NONE) != 0) {
         is_bonded = true;
-        struct bt_le_adv_param adv_param = low_duty ? *BT_LE_ADV_CONN_DIR_LOW_DUTY(&central_addr)
-                                                    : *BT_LE_ADV_CONN_DIR(&central_addr);
+        struct bt_le_adv_param adv_param =
+            low_duty ? *ZMK_ADV_CONN_DIR_SLOW(&central_addr) : *BT_LE_ADV_CONN_DIR(&central_addr);
         return bt_le_adv_start(&adv_param, NULL, 0, NULL, 0);
     } else {
         is_bonded = false;
@@ -91,6 +102,38 @@ static void advertising_cb(struct k_work *work) {
         k_work_reschedule(&advertising_work, K_MSEC(500));
     }
 }
+
+static void fast_advertising_cb(struct k_work *work) {
+    ARG_UNUSED(work);
+
+    if (!enabled || is_connected || !low_duty_advertising) {
+        return;
+    }
+
+    // Stopping frees the connection slot, so recycled() starts the fast burst. If the central is
+    // still away, the burst times out and advertising is slow again.
+    low_duty_advertising = false;
+
+    const int err = bt_le_adv_stop();
+    if (err < 0) {
+        LOG_ERR("Failed to stop slow advertising (%d)", err);
+    }
+}
+
+static K_WORK_DEFINE(fast_advertising_work, fast_advertising_cb);
+
+static int split_bt_peripheral_listener(const zmk_event_t *eh) {
+    const struct zmk_position_state_changed *ev = as_zmk_position_state_changed(eh);
+
+    if (ev && ev->state && low_duty_advertising) {
+        k_work_submit(&fast_advertising_work);
+    }
+
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(split_bt_peripheral, split_bt_peripheral_listener);
+ZMK_SUBSCRIPTION(split_bt_peripheral, zmk_position_state_changed);
 
 static void connected(struct bt_conn *conn, uint8_t err) {
     is_connected = (err == 0);
