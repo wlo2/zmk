@@ -477,6 +477,17 @@ endif # ZMK_SLEEP
 config ZMK_EXT_POWER
     bool "Enable support to control external power output"
 
+config ZMK_EXTERNAL_FLASH_SLEEP
+    bool "Put the external QSPI flash chip to sleep at boot"
+    default y if ZMK_SPLIT && !ZMK_SPLIT_ROLE_CENTRAL
+    depends on NORDIC_QSPI_NOR
+    select PM_DEVICE
+    help
+      Boards like the XIAO nRF52840 have a flash chip that ZMK does not use, and
+      it draws standby current for as long as it is awake. This puts it into deep
+      power-down once at boot, where it stays until the next reboot. Do not
+      enable it if anything stores data on that chip.
+
 config ZMK_PM
     bool
 
